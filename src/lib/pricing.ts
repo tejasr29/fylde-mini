@@ -15,12 +15,15 @@ export function lastSinglePenDispatch(
   const singlePenIds = new Set(
     products.filter((p) => p.singlePen).map((p) => p.id),
   );
-  const match = orders.find(
-    (o) =>
-      o.dispatchedAt !== null &&
-      o.lines.some((l) => singlePenIds.has(l.productId)),
-  );
-  return match?.dispatchedAt ?? null;
+  let latest: Date | null = null;
+  for (const o of orders) {
+    if (o.dispatchedAt === null) continue;
+    if (!o.lines.some((l) => singlePenIds.has(l.productId))) continue;
+    if (latest === null || o.dispatchedAt.getTime() > latest.getTime()) {
+      latest = o.dispatchedAt;
+    }
+  }
+  return latest;
 }
 
 /**
@@ -33,10 +36,8 @@ export function isPriceLockActive(
   now: Date,
 ): boolean {
   if (!lastDispatch) return false;
-  const daysSince = Math.floor(
-    (now.getTime() - lastDispatch.getTime()) / DAY_MS,
-  );
-  return daysSince <= PRICE_LOCK_DAYS;
+  const elapsedMs = now.getTime() - lastDispatch.getTime();
+  return elapsedMs < PRICE_LOCK_DAYS * DAY_MS;
 }
 
 /** The price a customer pays for one unit of `product` right now. */
@@ -54,10 +55,17 @@ export type Totals = {
   total: Money;
 };
 
+/** "109.00" -> 10900. Money strings have 2 decimals, so this is exact. */
+const toPence = (m: Money): number => Math.round(Number(m) * 100);
+const fromPence = (p: number): Money => (p / 100).toFixed(2);
+
 /**
  * Order totals. All prices INCLUDE VAT (UK retail), so `vat` is the VAT
  * contained in the subtotal, for the invoice - it is not added on top.
  * total = subtotal + delivery. Every value is a string with 2 decimals.
+ *
+ * Works in whole pence so floating point cannot drift, and rounds VAT once
+ * per VAT rate (on the summed gross) rather than per line.
  */
 export function computeTotals(
   lines: OrderLine[],
@@ -65,19 +73,27 @@ export function computeTotals(
   delivery: Money,
 ): Totals {
   let subtotal = 0;
-  let vat = 0;
+  const grossByRate = new Map<number, number>();
   for (const line of lines) {
     const product = products.find((p) => p.id === line.productId);
     if (!product) throw new Error(`Unknown product ${line.productId}`);
-    const lineTotal = Number(line.unitPrice) * line.quantity;
+    const lineTotal = toPence(line.unitPrice) * line.quantity;
     subtotal += lineTotal;
-    vat += (lineTotal * product.vatRate) / 100;
+    grossByRate.set(
+      product.vatRate,
+      (grossByRate.get(product.vatRate) ?? 0) + lineTotal,
+    );
   }
-  const total = subtotal + delivery;
+  let vat = 0;
+  for (const [rate, gross] of grossByRate) {
+    // VAT contained in a VAT-inclusive amount: gross * rate / (100 + rate)
+    vat += Math.round((gross * rate) / (100 + rate));
+  }
+  const total = subtotal + toPence(delivery);
   return {
-    subtotal: subtotal.toFixed(2),
-    vat: vat.toFixed(2),
-    delivery,
-    total: String(total),
+    subtotal: fromPence(subtotal),
+    vat: fromPence(vat),
+    delivery: fromPence(toPence(delivery)),
+    total: fromPence(total),
   };
 }
