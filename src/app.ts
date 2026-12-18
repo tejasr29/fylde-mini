@@ -27,14 +27,6 @@ app.use("/orders/*", async (c, next) => {
   c.set("userId", userId);
   await next();
 });
-app.use("/orders", async (c, next) => {
-  const userId = c.req.header("x-user-id");
-  if (!userId || !db.users.some((u) => u.id === userId)) {
-    return c.json({ error: "Unauthorised" }, 401);
-  }
-  c.set("userId", userId);
-  await next();
-});
 
 // Products
 app.get("/products", (c) => c.json({ data: db.products }));
@@ -44,8 +36,10 @@ const createOrderSchema = z.object({
   lines: z
     .array(
       z.object({
-        productId: z.number(),
-        quantity: z.number(),
+        productId: z.number().int(),
+        // whole units only: 0, negative or fractional quantities would
+        // produce zero/negative totals
+        quantity: z.number().int().min(1).max(99),
       }),
     )
     .min(1),
@@ -90,8 +84,11 @@ app.post("/orders", async (c) => {
 
 // View one order
 app.get("/orders/:id", (c) => {
+  const userId = c.get("userId");
   const id = Number(c.req.param("id"));
-  const order = db.orders.find((o) => o.id === id);
+  // Patient health data: only the owner may see an order. Someone else's
+  // order gets the same 404 as a missing one so ids cannot be probed.
+  const order = db.orders.find((o) => o.id === id && o.userId === userId);
   if (!order) return c.json({ error: "Not found" }, 404);
   return c.json({ data: order });
 });
@@ -116,11 +113,20 @@ app.post("/webhooks/payment", async (c) => {
   if (!order) return c.json({ error: "Not found" }, 404);
 
   if (parsed.data.status === "paid") {
+    // Providers retry: a repeat (or an order already paid/dispatched/cancelled)
+    // must not run the side effects again or move the status backwards.
+    if (order.status !== "pending") return c.json({ ok: true });
+
+    // Is this the customer's first PAID order? Decide before marking it paid.
+    const hadEarlierPaidOrder = db.orders.some(
+      (o) => o.userId === order.userId && o.id !== order.id && o.paymentId !== null,
+    );
+
     order.status = "paid";
     order.paymentId = parsed.data.paymentId;
 
     const customer = db.users.find((u) => u.id === order.userId);
-    if (customer?.referredBy) {
+    if (customer?.referredBy && !hadEarlierPaidOrder) {
       const referrer = db.users.find((u) => u.id === customer.referredBy);
       if (referrer) {
         referrer.credit = (Number(referrer.credit) + REFERRAL_REWARD).toFixed(2);
